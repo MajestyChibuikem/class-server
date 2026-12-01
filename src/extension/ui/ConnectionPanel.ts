@@ -8,12 +8,16 @@ export class ConnectionPanel {
   private static instance: ConnectionPanel | undefined;
   private panel: vscode.WebviewPanel;
   private updateTimer?: NodeJS.Timeout;
+  private disposed = false;
 
   private constructor(
     private httpUrl: string,
     private wsUrl: string,
     private httpLocalUrl: string,
     private getConnectionCount: () => number,
+    private getAttendanceInfo: () => { count: number; latestHash: string },
+    private triggerAttendance: () => void,
+    private viewLedger: () => void,
     private stopServer: () => void,
     context: vscode.ExtensionContext
   ) {
@@ -42,6 +46,12 @@ export class ConnectionPanel {
           vscode.env.clipboard.writeText(this.wsUrl);
           vscode.window.showInformationMessage('WebSocket URL copied to clipboard!');
           break;
+        case 'triggerAttendance':
+          this.triggerAttendance();
+          break;
+        case 'viewLedger':
+          this.viewLedger();
+          break;
         case 'stopServer':
           this.stopServer();
           this.panel.dispose();
@@ -62,6 +72,9 @@ export class ConnectionPanel {
     wsUrl: string,
     httpLocalUrl: string,
     getConnectionCount: () => number,
+    getAttendanceInfo: () => { count: number; latestHash: string },
+    triggerAttendance: () => void,
+    viewLedger: () => void,
     stopServer: () => void,
     context: vscode.ExtensionContext
   ): Promise<ConnectionPanel> {
@@ -70,17 +83,30 @@ export class ConnectionPanel {
       return ConnectionPanel.instance;
     }
     ConnectionPanel.instance = new ConnectionPanel(
-      httpUrl, wsUrl, httpLocalUrl, getConnectionCount, stopServer, context
+      httpUrl,
+      wsUrl,
+      httpLocalUrl,
+      getConnectionCount,
+      getAttendanceInfo,
+      triggerAttendance,
+      viewLedger,
+      stopServer,
+      context
     );
     return ConnectionPanel.instance;
   }
 
   /**
-   * Update the displayed connection count.
+   * Update the displayed counts and ledger status.
    */
-  updateCount(count: number): void {
+  updateStatus(connectionCount: number, attendanceCount: number, latestHash: string): void {
     if (this.panel.visible) {
-      this.panel.webview.postMessage({ command: 'updateCount', count });
+      this.panel.webview.postMessage({
+        command: 'updateStatus',
+        count: connectionCount,
+        attendanceCount,
+        latestHash,
+      });
     }
   }
 
@@ -92,17 +118,23 @@ export class ConnectionPanel {
   }
 
   dispose(): void {
+    if (this.disposed) {
+      return;
+    }
+    this.disposed = true;
     if (this.updateTimer) {
       clearInterval(this.updateTimer);
       this.updateTimer = undefined;
     }
     ConnectionPanel.instance = undefined;
+    this.panel.dispose();
   }
 
   private startUpdating(): void {
     this.updateTimer = setInterval(() => {
       const count = this.getConnectionCount();
-      this.updateCount(count);
+      const attendance = this.getAttendanceInfo();
+      this.updateStatus(count, attendance.count, attendance.latestHash);
     }, 1000);
   }
 
@@ -210,6 +242,16 @@ export class ConnectionPanel {
   </div>
 
   <div class="card">
+    <div class="card-title">Verified Attendance (Cryptographic Ledger)</div>
+    <div class="count-display" id="attendance-count">0</div>
+    <div class="count-label" id="attendance-label">students verified</div>
+    <div style="margin-top: 10px; font-size: 11px; color: #858585;">Latest Ledger Hash:</div>
+    <div class="url-box" id="ledger-hash" style="color: #4ec9b0; font-size: 11px;">Genesis: 0000000000000000...</div>
+    <button class="btn btn-primary" onclick="triggerAttendance()">Trigger Attendance Now</button>
+    <button class="btn btn-secondary" onclick="viewLedger()">View Ledger Details</button>
+  </div>
+
+  <div class="card">
     <div class="card-title">WiFi URL (same network)</div>
     <div class="url-box">${this.httpUrl}</div>
     <div class="qr-wrap">
@@ -235,12 +277,24 @@ export class ConnectionPanel {
   <script>
     const vscode = acquireVsCodeApi();
     window.addEventListener('message', e => {
-      if (e.data.command === 'updateCount') {
+      if (e.data.command === 'updateStatus') {
         document.getElementById('count').textContent = e.data.count;
+        document.getElementById('attendance-count').textContent = e.data.attendanceCount;
+        if (e.data.latestHash) {
+          const hash = e.data.latestHash;
+          const displayHash = hash.length > 20 ? hash.substring(0, 16) + '...' + hash.substring(hash.length - 8) : hash;
+          document.getElementById('ledger-hash').textContent = displayHash;
+        }
       }
     });
     function copy(type) {
       vscode.postMessage({ command: type === 'wifi' ? 'copyWifiUrl' : 'copyWsUrl' });
+    }
+    function triggerAttendance() {
+      vscode.postMessage({ command: 'triggerAttendance' });
+    }
+    function viewLedger() {
+      vscode.postMessage({ command: 'viewLedger' });
     }
     function stop() {
       vscode.postMessage({ command: 'stopServer' });

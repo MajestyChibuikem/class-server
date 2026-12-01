@@ -51,6 +51,16 @@
         "command": "classroomSync.student.copyToWorkspace",
         "title": "Classroom: Copy Current File to Workspace (Student)",
         "icon": "$(copy)"
+      },
+      {
+        "command": "classroomSync.teacher.triggerAttendance",
+        "title": "Classroom: Trigger Attendance Check-In (Teacher)",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "classroomSync.student.updateProfile",
+        "title": "Classroom: Update Student Profile (Student)",
+        "icon": "$(account)"
       }
     ],
     "configuration": {
@@ -118,6 +128,33 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically reconnect to teacher on disconnect (student mode)"
+        },
+        "classroomSync.student.name": {
+          "type": "string",
+          "default": "",
+          "description": "Student full name for attendance check-in"
+        },
+        "classroomSync.student.id": {
+          "type": "string",
+          "default": "",
+          "description": "Student Matriculation / School ID for attendance check-in"
+        },
+        "classroomSync.attendance.serverUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional institutional attendance server URL to upload sealed ledgers"
+        },
+        "classroomSync.attendance.randomMin": {
+          "type": "number",
+          "default": 5,
+          "minimum": 1,
+          "description": "Minimum minutes into lecture before randomized attendance check-in triggers"
+        },
+        "classroomSync.attendance.randomMax": {
+          "type": "number",
+          "default": 30,
+          "minimum": 1,
+          "description": "Maximum minutes into lecture before randomized attendance check-in triggers"
         }
       }
     }

@@ -4,6 +4,7 @@ import * as vscode from 'vscode';
 import { nanoid } from 'nanoid';
 import { ConnectionManager } from './ConnectionManager';
 import { MessageBroker } from './MessageBroker';
+import { AttendanceEngine } from './AttendanceEngine';
 import { MessageType, AuthMessage } from '../types/messages';
 import { SessionConfig } from '../types/config';
 
@@ -17,6 +18,7 @@ export class WebSocketServer {
   private wsServer?: WSWebSocketServer;
   private connectionManager: ConnectionManager;
   private messageBroker: MessageBroker;
+  private attendanceEngine?: AttendanceEngine;
   private sessionConfig?: SessionConfig;
   private onConnectionCountChange?: (count: number) => void;
 
@@ -38,6 +40,29 @@ export class WebSocketServer {
       try {
         // Create session ID
         const sessionId = nanoid();
+
+        // Initialize Attendance Engine
+        this.attendanceEngine = new AttendanceEngine(sessionId);
+
+        // Listen for student attendance responses
+        this.messageBroker.onAttendanceResponse((clientId, response) => {
+          if (!this.attendanceEngine) return;
+          const result = this.attendanceEngine.processResponse(response);
+          this.messageBroker.sendAttendanceConfirmed(
+            clientId,
+            response.studentName,
+            result.status,
+            result.reason
+          );
+        });
+
+        // Start randomized silent check-in challenge if configured
+        const attendanceConfig = vscode.workspace.getConfiguration('classroomSync.attendance');
+        const randomMin = attendanceConfig.get<number>('randomMin', 5);
+        const randomMax = attendanceConfig.get<number>('randomMax', 30);
+        this.attendanceEngine.startRandomSchedule(randomMin, randomMax, (nonce) => {
+          this.messageBroker.broadcastAttendanceChallenge(nonce, sessionId);
+        });
 
         // Create session config
         this.sessionConfig = {
@@ -91,6 +116,10 @@ export class WebSocketServer {
    * Stop the servers
    */
   async stop(): Promise<void> {
+    if (this.attendanceEngine) {
+      this.attendanceEngine.dispose();
+    }
+
     // Broadcast server closing message
     if (this.connectionManager.getConnectionCount() > 0) {
       this.messageBroker.broadcastServerClosing('Server is shutting down');
@@ -139,6 +168,13 @@ export class WebSocketServer {
    */
   setConnectionCountCallback(callback: (count: number) => void): void {
     this.onConnectionCountChange = callback;
+  }
+
+  /**
+   * Get attendance engine
+   */
+  getAttendanceEngine(): AttendanceEngine | undefined {
+    return this.attendanceEngine;
   }
 
   /**

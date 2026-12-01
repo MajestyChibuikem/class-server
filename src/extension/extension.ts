@@ -2,19 +2,23 @@ import * as vscode from 'vscode';
 import { StatusBarManager, Mode } from './ui/StatusBar';
 import { ConnectionPanel } from './ui/ConnectionPanel';
 import { WebSocketServer } from './server/WebSocketServer';
+import { AttendanceLedger } from './server/AttendanceLedger';
+import { LedgerOutbox } from './server/LedgerOutbox';
 import { getLocalNetworkIP, formatConnectionUrls } from './server/NetworkUtils';
 import { FileSyncManager } from './sync/FileSyncManager';
 import { WebSocketClient } from './client/WebSocketClient';
 import { VirtualDocumentProvider } from './client/VirtualDocumentProvider';
+import { DecorationManager } from './client/DecorationManager';
 
 let statusBar: StatusBarManager;
 let serverInstance: WebSocketServer | null = null;
 let fileSyncManager: FileSyncManager | null = null;
 let connectionPanel: ConnectionPanel | null = null;
+let ledgerOutputChannel: vscode.OutputChannel | null = null;
 
 let studentClient: WebSocketClient | null = null;
 let virtualDocProvider: VirtualDocumentProvider | null = null;
-let virtualDocRegistration: vscode.Disposable | null = null;
+let decorationManager: DecorationManager | null = null;
 let lastFileUpdate: { content: string; language: string; fileName: string } | null = null;
 
 export function activate(context: vscode.ExtensionContext) {
@@ -23,20 +27,32 @@ export function activate(context: vscode.ExtensionContext) {
   statusBar = new StatusBarManager();
   context.subscriptions.push(statusBar);
 
-  // Register virtual document provider for student mode
+  // Register virtual document providers for student mode (dual-pane)
   virtualDocProvider = new VirtualDocumentProvider();
-  virtualDocRegistration = vscode.workspace.registerTextDocumentContentProvider(
-    VirtualDocumentProvider.scheme,
-    virtualDocProvider
+  decorationManager = new DecorationManager();
+
+  context.subscriptions.push(
+    vscode.workspace.registerTextDocumentContentProvider(
+      VirtualDocumentProvider.schemeTotal,
+      virtualDocProvider
+    ),
+    vscode.workspace.registerTextDocumentContentProvider(
+      VirtualDocumentProvider.schemeFocus,
+      virtualDocProvider
+    ),
+    vscode.workspace.registerTextDocumentContentProvider(
+      VirtualDocumentProvider.scheme,
+      virtualDocProvider
+    ),
+    { dispose: () => decorationManager?.dispose() }
   );
-  context.subscriptions.push(virtualDocRegistration);
 
   // Teacher commands
   context.subscriptions.push(
     vscode.commands.registerCommand('classroomSync.teacher.startServer', () => startTeacherServer(context))
   );
   context.subscriptions.push(
-    vscode.commands.registerCommand('classroomSync.teacher.stopServer', () => stopTeacherServer())
+    vscode.commands.registerCommand('classroomSync.teacher.stopServer', () => stopTeacherServer(context))
   );
   context.subscriptions.push(
     vscode.commands.registerCommand('classroomSync.teacher.configureFiles', () => configureFiles())
@@ -44,16 +60,22 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('classroomSync.teacher.showConnection', () => showConnectionInfo(context))
   );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('classroomSync.teacher.triggerAttendance', () => triggerAttendanceCheckIn())
+  );
 
   // Student commands
   context.subscriptions.push(
-    vscode.commands.registerCommand('classroomSync.student.connect', () => connectAsStudent())
+    vscode.commands.registerCommand('classroomSync.student.connect', () => connectAsStudent(context))
   );
   context.subscriptions.push(
     vscode.commands.registerCommand('classroomSync.student.disconnect', () => disconnectStudent())
   );
   context.subscriptions.push(
     vscode.commands.registerCommand('classroomSync.student.copyToWorkspace', () => copyToWorkspace())
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('classroomSync.student.updateProfile', () => promptStudentProfile(true))
   );
 }
 
@@ -78,6 +100,9 @@ async function startTeacherServer(context: vscode.ExtensionContext): Promise<voi
     const requireAuth = config.get<boolean>('server.requireAuth', false);
 
     serverInstance = new WebSocketServer(port, requireAuth, context);
+    serverInstance.setConnectionCountCallback((count) => {
+      statusBar.setConnectionCount(count);
+    });
 
     const messageBroker = serverInstance.getMessageBroker();
     fileSyncManager = new FileSyncManager(messageBroker);
@@ -104,7 +129,7 @@ async function startTeacherServer(context: vscode.ExtensionContext): Promise<voi
 // ---------------------------------------------------------------------------
 // Teacher: Stop
 // ---------------------------------------------------------------------------
-async function stopTeacherServer(): Promise<void> {
+async function stopTeacherServer(context: vscode.ExtensionContext): Promise<void> {
   if (!serverInstance) {
     vscode.window.showInformationMessage('No session running.');
     return;
@@ -122,11 +147,22 @@ async function stopTeacherServer(): Promise<void> {
       connectionPanel = null;
     }
 
+    // Seal and distribute the attendance ledger before closing connections
+    const engine = serverInstance.getAttendanceEngine();
+    if (engine) {
+      const sealed = engine.seal(vscode.env.machineId);
+      if (serverInstance.getConnectionCount() > 0) {
+        serverInstance.getMessageBroker().broadcastLedgerSealed(sealed);
+        await new Promise((resolve) => setTimeout(resolve, 800));
+      }
+      await LedgerOutbox.save(context, sealed);
+    }
+
     await serverInstance.stop();
     serverInstance.dispose();
     serverInstance = null;
     statusBar.setMode(Mode.INACTIVE);
-    vscode.window.showInformationMessage('Teaching session stopped.');
+    vscode.window.showInformationMessage('Teaching session stopped and attendance ledger sealed.');
   } catch (error: any) {
     vscode.window.showErrorMessage(`Failed to stop session: ${error.message}`);
     if (fileSyncManager) { fileSyncManager.dispose(); fileSyncManager = null; }
@@ -220,21 +256,140 @@ async function openConnectionPanel(
     wsUrl,
     httpLocalUrl,
     () => serverInstance?.getConnectionCount() ?? 0,
-    () => stopTeacherServer(),
+    () => {
+      const engine = serverInstance?.getAttendanceEngine();
+      return {
+        count: engine?.getAttendanceCount() ?? 0,
+        latestHash: engine?.getLedger().getLatestHash() ?? AttendanceLedger.GENESIS_HASH,
+      };
+    },
+    () => triggerAttendanceCheckIn(),
+    () => showLedgerOutput(),
+    () => stopTeacherServer(context),
     context
   );
 }
 
 // ---------------------------------------------------------------------------
-// Student: Connect
+// Teacher: Trigger attendance & View ledger
 // ---------------------------------------------------------------------------
-async function connectAsStudent(): Promise<void> {
+async function triggerAttendanceCheckIn(): Promise<void> {
+  if (!serverInstance) {
+    vscode.window.showWarningMessage('Start a teaching session first.');
+    return;
+  }
+
+  const sessionConfig = serverInstance.getSessionConfig();
+  const engine = serverInstance.getAttendanceEngine();
+  if (!sessionConfig || !engine) {
+    vscode.window.showWarningMessage('Attendance engine is not initialized.');
+    return;
+  }
+
+  const nonce = engine.triggerChallenge();
+  serverInstance.getMessageBroker().broadcastAttendanceChallenge(nonce, sessionConfig.sessionId);
+  vscode.window.showInformationMessage(
+    'Attendance check-in challenge triggered! Collecting student responses (60s window).'
+  );
+}
+
+function showLedgerOutput(): void {
+  if (!serverInstance) {
+    vscode.window.showWarningMessage('No teaching session running.');
+    return;
+  }
+
+  const sessionConfig = serverInstance.getSessionConfig();
+  const engine = serverInstance.getAttendanceEngine();
+  if (!sessionConfig || !engine) {
+    return;
+  }
+
+  if (!ledgerOutputChannel) {
+    ledgerOutputChannel = vscode.window.createOutputChannel('Classroom Attendance Ledger');
+  }
+
+  const entries = engine.getLedger().getEntries();
+  ledgerOutputChannel.clear();
+  ledgerOutputChannel.appendLine('=== Classroom Attendance Cryptographic Ledger ===');
+  ledgerOutputChannel.appendLine(`Session ID : ${sessionConfig.sessionId}`);
+  ledgerOutputChannel.appendLine(`Verified   : ${entries.length} student(s)`);
+  ledgerOutputChannel.appendLine(`Chain Tip  : ${engine.getLedger().getLatestHash()}`);
+  ledgerOutputChannel.appendLine('');
+
+  if (entries.length === 0) {
+    ledgerOutputChannel.appendLine('No verified check-ins recorded yet.');
+  } else {
+    for (const entry of entries) {
+      const timeStr = new Date(entry.timestamp).toLocaleTimeString();
+      ledgerOutputChannel.appendLine(
+        `#${entry.index} | ${entry.studentId} | ${entry.studentName} | ${timeStr} | hash=${entry.hash.slice(0, 16)}...`
+      );
+    }
+  }
+
+  ledgerOutputChannel.show(true);
+}
+
+// ---------------------------------------------------------------------------
+// Student: Profile & Connect
+// ---------------------------------------------------------------------------
+async function promptStudentProfile(forcePrompt: boolean): Promise<boolean> {
+  const cfg = vscode.workspace.getConfiguration('classroomSync.student');
+  const currentName = cfg.get<string>('name', '').trim();
+  const currentId = cfg.get<string>('id', '').trim();
+
+  if (!forcePrompt && currentName && currentId) {
+    return true;
+  }
+
+  const name = await vscode.window.showInputBox({
+    title: 'Classroom Student Profile (1/2)',
+    prompt: 'Enter your full name for attendance check-in',
+    placeHolder: 'Jane Doe',
+    value: currentName,
+    ignoreFocusOut: true,
+    validateInput: (v) => (!v || !v.trim() ? 'Full name is required' : null),
+  });
+  if (name === undefined) {
+    return false;
+  }
+
+  const studentId = await vscode.window.showInputBox({
+    title: 'Classroom Student Profile (2/2)',
+    prompt: 'Enter your Student / Matriculation ID for attendance check-in',
+    placeHolder: 'CSC/2022/0142',
+    value: currentId,
+    ignoreFocusOut: true,
+    validateInput: (v) => (!v || !v.trim() ? 'Student ID is required' : null),
+  });
+  if (studentId === undefined) {
+    return false;
+  }
+
+  await cfg.update('name', name.trim(), vscode.ConfigurationTarget.Global);
+  await cfg.update('id', studentId.trim(), vscode.ConfigurationTarget.Global);
+
+  if (forcePrompt) {
+    vscode.window.showInformationMessage(
+      `Student profile saved: ${name.trim()} (${studentId.trim()})`
+    );
+  }
+  return true;
+}
+
+async function connectAsStudent(context: vscode.ExtensionContext): Promise<void> {
   if (serverInstance) {
     vscode.window.showWarningMessage('Stop the teaching session first.');
     return;
   }
   if (studentClient) {
     vscode.window.showInformationMessage('Already connected to a session.');
+    return;
+  }
+
+  const profileReady = await promptStudentProfile(false);
+  if (!profileReady) {
     return;
   }
 
@@ -264,21 +419,99 @@ async function connectAsStudent(): Promise<void> {
     statusBar.setConnected(false);
   });
 
-  studentClient.onFileUpdate((update) => {
+  studentClient.onFileUpdate(async (update) => {
     lastFileUpdate = { content: update.content, language: update.language, fileName: update.fileName };
 
     if (virtualDocProvider) {
       virtualDocProvider.update(update.content, update.language, update.fileName);
 
-      // Open the virtual document (will reuse existing tab if already open)
-      const uri = virtualDocProvider.uri;
-      vscode.workspace.openTextDocument(uri).then((doc) => {
-        vscode.window.showTextDocument(doc, {
-          viewColumn: vscode.ViewColumn.Active,
-          preserveFocus: true,
-          preview: true,
-        });
-      });
+      try {
+        const totalUriStr = virtualDocProvider.totalUri.toString();
+        const focusUriStr = virtualDocProvider.focusUri.toString();
+
+        const existingTotal = vscode.window.visibleTextEditors.find(
+          (e) => e.document.uri.toString() === totalUriStr
+        );
+        if (!existingTotal) {
+          const totalDoc = await vscode.workspace.openTextDocument(virtualDocProvider.totalUri);
+          await vscode.window.showTextDocument(totalDoc, {
+            viewColumn: vscode.ViewColumn.One,
+            preserveFocus: true,
+            preview: false,
+          });
+        }
+
+        let focusEditor = vscode.window.visibleTextEditors.find(
+          (e) => e.document.uri.toString() === focusUriStr
+        );
+        if (!focusEditor) {
+          const focusDoc = await vscode.workspace.openTextDocument(virtualDocProvider.focusUri);
+          focusEditor = await vscode.window.showTextDocument(focusDoc, {
+            viewColumn: vscode.ViewColumn.Two,
+            preserveFocus: true,
+            preview: false,
+          });
+        }
+
+        // Apply cursor line & selection if provided
+        if (focusEditor && update.cursorPosition && decorationManager) {
+          decorationManager.apply(
+            focusEditor,
+            update.cursorPosition.line,
+            update.cursorPosition.character,
+            update.selection
+          );
+        }
+      } catch (err) {
+        console.error('Error opening dual-pane student documents:', err);
+      }
+    }
+  });
+
+  studentClient.onCursorMove((line, character, selection) => {
+    if (!virtualDocProvider || !decorationManager) return;
+    const focusUriStr = virtualDocProvider.focusUri.toString();
+    const focusEditor = vscode.window.visibleTextEditors.find(
+      (e) => e.document.uri.toString() === focusUriStr
+    );
+    if (focusEditor) {
+      decorationManager.apply(focusEditor, line, character, selection);
+    }
+  });
+
+  studentClient.onAttendanceConfirmed((_studentName, status, reason) => {
+    if (status === 'accepted') {
+      vscode.window.setStatusBarMessage('$(check) Classroom: Attendance verified', 5000);
+    } else if (reason === 'duplicate_machine') {
+      vscode.window.showWarningMessage(
+        'Attendance rejected: This device has already checked in another student for this session.'
+      );
+    } else {
+      vscode.window.showWarningMessage(`Attendance check-in rejected (${reason || 'unknown'}).`);
+    }
+  });
+
+  studentClient.onLedgerSealed(async (ledger) => {
+    if (!AttendanceLedger.verify(ledger)) {
+      vscode.window.showWarningMessage('Received attendance ledger failed cryptographic verification!');
+      return;
+    }
+
+    try {
+      const attendanceDir = vscode.Uri.joinPath(context.globalStorageUri, 'attendance');
+      await vscode.workspace.fs.createDirectory(attendanceDir);
+      const ledgerFile = vscode.Uri.joinPath(
+        attendanceDir,
+        `${ledger.date}_${ledger.sessionId}.json`
+      );
+      const data = Buffer.from(JSON.stringify(ledger, null, 2), 'utf-8');
+      await vscode.workspace.fs.writeFile(ledgerFile, data);
+      vscode.window.showInformationMessage(
+        `Attendance ledger saved locally (${ledger.entries.length} student(s) recorded).`
+      );
+    } catch (err: any) {
+      console.error('Error saving sealed ledger:', err);
+      vscode.window.showErrorMessage(`Failed to save attendance ledger: ${err.message}`);
     }
   });
 
@@ -292,6 +525,14 @@ async function disconnectStudent(): Promise<void> {
   if (!studentClient) {
     vscode.window.showInformationMessage('Not connected to any session.');
     return;
+  }
+
+  if (decorationManager) {
+    const focusUriStr = virtualDocProvider?.focusUri.toString();
+    const focusEditor = vscode.window.visibleTextEditors.find(
+      (e) => e.document.uri.toString() === focusUriStr
+    );
+    decorationManager.clear(focusEditor);
   }
 
   studentClient.disconnect();
@@ -348,4 +589,6 @@ export function deactivate() {
   }
   if (studentClient) { studentClient.disconnect(); studentClient = null; }
   if (virtualDocProvider) { virtualDocProvider.dispose(); virtualDocProvider = null; }
+  if (decorationManager) { decorationManager.dispose(); decorationManager = null; }
+  if (ledgerOutputChannel) { ledgerOutputChannel.dispose(); ledgerOutputChannel = null; }
 }

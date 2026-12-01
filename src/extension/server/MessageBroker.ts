@@ -6,15 +6,23 @@ import {
   ConnectedMessage,
   FileUpdateMessage,
   FileSwitchMessage,
+  CursorMoveMessage,
   StatsMessage,
   ServerClosingMessage,
   PongMessage,
+  AttendanceChallengeMessage,
+  AttendanceResponseMessage,
+  AttendanceConfirmedMessage,
+  LedgerSealedMessage,
+  SealedLedger,
 } from '../types/messages';
 
 /**
  * Message broker for routing and broadcasting messages between teacher and students
  */
 export class MessageBroker {
+  private attendanceResponseHandlers: ((clientId: string, message: AttendanceResponseMessage) => void)[] = [];
+
   constructor(private connectionManager: ConnectionManager) {}
 
   /**
@@ -46,7 +54,11 @@ export class MessageBroker {
     fileName: string,
     language: string,
     content: string,
-    cursorPosition?: { line: number; character: number }
+    cursorPosition?: { line: number; character: number },
+    selection?: {
+      anchor: { line: number; character: number };
+      active: { line: number; character: number };
+    }
   ): void {
     const message: FileUpdateMessage = {
       type: MessageType.FILE_UPDATE,
@@ -56,6 +68,7 @@ export class MessageBroker {
       language,
       content,
       cursorPosition,
+      selection,
     };
     this.broadcast(message);
   }
@@ -68,7 +81,11 @@ export class MessageBroker {
     fileName: string,
     language: string,
     content: string,
-    cursorPosition?: { line: number; character: number }
+    cursorPosition?: { line: number; character: number },
+    selection?: {
+      anchor: { line: number; character: number };
+      active: { line: number; character: number };
+    }
   ): void {
     const message: FileSwitchMessage = {
       type: MessageType.FILE_SWITCH,
@@ -78,6 +95,28 @@ export class MessageBroker {
       language,
       content,
       cursorPosition,
+      selection,
+    };
+    this.broadcast(message);
+  }
+
+  /**
+   * Broadcast cursor and selection movement to all students
+   */
+  broadcastCursorMove(
+    line: number,
+    character: number,
+    selection?: {
+      anchor: { line: number; character: number };
+      active: { line: number; character: number };
+    }
+  ): void {
+    const message: CursorMoveMessage = {
+      type: MessageType.CURSOR_MOVE,
+      timestamp: Date.now(),
+      line,
+      character,
+      selection,
     };
     this.broadcast(message);
   }
@@ -118,6 +157,59 @@ export class MessageBroker {
   }
 
   /**
+   * Broadcast an attendance challenge to all students
+   */
+  broadcastAttendanceChallenge(nonce: string, sessionId: string): void {
+    const message: AttendanceChallengeMessage = {
+      type: MessageType.ATTENDANCE_CHALLENGE,
+      timestamp: Date.now(),
+      nonce,
+      sessionId,
+    };
+    this.broadcast(message);
+  }
+
+  /**
+   * Send attendance confirmation result to a specific student client
+   */
+  sendAttendanceConfirmed(
+    clientId: string,
+    studentName: string,
+    status: 'accepted' | 'rejected',
+    reason?: string
+  ): void {
+    const message: AttendanceConfirmedMessage = {
+      type: MessageType.ATTENDANCE_CONFIRMED,
+      timestamp: Date.now(),
+      studentName,
+      status,
+      reason,
+    };
+    this.connectionManager.sendToClient(clientId, JSON.stringify(message));
+  }
+
+  /**
+   * Broadcast the finalized, sealed attendance ledger to all students
+   */
+  broadcastLedgerSealed(ledger: SealedLedger): void {
+    const message: LedgerSealedMessage = {
+      type: MessageType.LEDGER_SEALED,
+      timestamp: Date.now(),
+      ledger,
+    };
+    this.broadcast(message);
+  }
+
+  /**
+   * Register listener for student attendance responses
+   */
+  onAttendanceResponse(
+    handler: (clientId: string, message: AttendanceResponseMessage) => void
+  ): void {
+    this.attendanceResponseHandlers.push(handler);
+  }
+
+  /**
    * Handle incoming message from a student
    */
   handleStudentMessage(clientId: string, rawMessage: string): void {
@@ -133,6 +225,12 @@ export class MessageBroker {
 
         case MessageType.AUTH:
           // Authentication handled by WebSocketServer
+          break;
+
+        case MessageType.ATTENDANCE_RESPONSE:
+          this.attendanceResponseHandlers.forEach((handler) =>
+            handler(clientId, message as AttendanceResponseMessage)
+          );
           break;
 
         default:

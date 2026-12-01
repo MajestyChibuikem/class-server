@@ -13,6 +13,8 @@ export class FileSyncManager {
   private activeEditor?: vscode.TextEditor;
   private currentDocument?: vscode.TextDocument;
   private debounceTimer?: NodeJS.Timeout;
+  private cursorThrottleTimer?: NodeJS.Timeout;
+  private lastCursorBroadcast = 0;
   private subscriptions: vscode.Disposable[] = [];
 
   constructor(private messageBroker: MessageBroker) {
@@ -35,6 +37,12 @@ export class FileSyncManager {
       (event) => this.handleDocumentChange(event)
     );
     this.subscriptions.push(documentChangeSubscription);
+
+    // Listen to cursor and selection changes
+    const selectionChangeSubscription = vscode.window.onDidChangeTextEditorSelection(
+      (event) => this.handleSelectionChange(event)
+    );
+    this.subscriptions.push(selectionChangeSubscription);
 
     // Handle initial editor if one is already open
     if (vscode.window.activeTextEditor) {
@@ -62,6 +70,12 @@ export class FileSyncManager {
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = undefined;
+    }
+
+    // Clear cursor throttle timer
+    if (this.cursorThrottleTimer) {
+      clearTimeout(this.cursorThrottleTimer);
+      this.cursorThrottleTimer = undefined;
     }
 
     // Dispose of all subscriptions
@@ -127,6 +141,52 @@ export class FileSyncManager {
   }
 
   /**
+   * Handle active editor selection changes (cursor movement & text selection)
+   */
+  private handleSelectionChange(event: vscode.TextEditorSelectionChangeEvent): void {
+    if (!this.activeEditor || event.textEditor !== this.activeEditor) {
+      return;
+    }
+
+    if (!this.currentDocument || event.textEditor.document.uri.toString() !== this.currentDocument.uri.toString()) {
+      return;
+    }
+
+    if (!this.shouldSyncFile(event.textEditor.document)) {
+      return;
+    }
+
+    const sel = event.selections[0];
+    if (!sel) return;
+
+    const line = sel.active.line;
+    const character = sel.active.character;
+    const selection = {
+      anchor: { line: sel.anchor.line, character: sel.anchor.character },
+      active: { line: sel.active.line, character: sel.active.character },
+    };
+
+    const now = Date.now();
+    const timeSinceLast = now - this.lastCursorBroadcast;
+
+    const broadcast = () => {
+      this.lastCursorBroadcast = Date.now();
+      this.cursorThrottleTimer = undefined;
+      this.messageBroker.broadcastCursorMove(line, character, selection);
+    };
+
+    if (timeSinceLast >= 50) {
+      if (this.cursorThrottleTimer) {
+        clearTimeout(this.cursorThrottleTimer);
+        this.cursorThrottleTimer = undefined;
+      }
+      broadcast();
+    } else if (!this.cursorThrottleTimer) {
+      this.cursorThrottleTimer = setTimeout(broadcast, 50 - timeSinceLast);
+    }
+  }
+
+  /**
    * Sync file switch (immediate, no debounce)
    */
   private async syncFileSwitch(document: vscode.TextDocument): Promise<void> {
@@ -142,13 +202,22 @@ export class FileSyncManager {
         return;
       }
 
-      // Get cursor position if available
+      // Get cursor position and selection if available
       let cursorPosition: { line: number; character: number } | undefined;
+      let selection: {
+        anchor: { line: number; character: number };
+        active: { line: number; character: number };
+      } | undefined;
+
       if (this.activeEditor) {
-        const selection = this.activeEditor.selection;
+        const sel = this.activeEditor.selection;
         cursorPosition = {
-          line: selection.active.line,
-          character: selection.active.character,
+          line: sel.active.line,
+          character: sel.active.character,
+        };
+        selection = {
+          anchor: { line: sel.anchor.line, character: sel.anchor.character },
+          active: { line: sel.active.line, character: sel.active.character },
         };
       }
 
@@ -158,7 +227,8 @@ export class FileSyncManager {
         fileInfo.fileName,
         fileInfo.language,
         fileInfo.content,
-        cursorPosition
+        cursorPosition,
+        selection
       );
     } catch (error) {
       console.error('Error syncing file switch:', error);
@@ -181,13 +251,22 @@ export class FileSyncManager {
         return;
       }
 
-      // Get cursor position if available
+      // Get cursor position and selection if available
       let cursorPosition: { line: number; character: number } | undefined;
+      let selection: {
+        anchor: { line: number; character: number };
+        active: { line: number; character: number };
+      } | undefined;
+
       if (this.activeEditor) {
-        const selection = this.activeEditor.selection;
+        const sel = this.activeEditor.selection;
         cursorPosition = {
-          line: selection.active.line,
-          character: selection.active.character,
+          line: sel.active.line,
+          character: sel.active.character,
+        };
+        selection = {
+          anchor: { line: sel.anchor.line, character: sel.anchor.character },
+          active: { line: sel.active.line, character: sel.active.character },
         };
       }
 
@@ -197,7 +276,8 @@ export class FileSyncManager {
         fileInfo.fileName,
         fileInfo.language,
         fileInfo.content,
-        cursorPosition
+        cursorPosition,
+        selection
       );
     } catch (error) {
       console.error('Error syncing file update:', error);

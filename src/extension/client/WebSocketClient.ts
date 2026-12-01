@@ -1,16 +1,41 @@
 import * as vscode from 'vscode';
+import * as crypto from 'crypto';
 import { WebSocket } from 'ws';
+import { MessageType, SealedLedger } from '../types/messages';
 
 export interface FileUpdate {
   filePath: string;
   fileName: string;
   language: string;
   content: string;
+  cursorPosition?: {
+    line: number;
+    character: number;
+  };
+  selection?: {
+    anchor: { line: number; character: number };
+    active: { line: number; character: number };
+  };
 }
+
+export type CursorMoveListener = (
+  line: number,
+  character: number,
+  selection?: {
+    anchor: { line: number; character: number };
+    active: { line: number; character: number };
+  }
+) => void;
 
 type FileUpdateListener = (update: FileUpdate) => void;
 type ConnectedListener = (sessionId: string) => void;
 type DisconnectedListener = () => void;
+type AttendanceConfirmedListener = (
+  studentName: string,
+  status: 'accepted' | 'rejected',
+  reason?: string
+) => void;
+type LedgerSealedListener = (ledger: SealedLedger) => void;
 
 /**
  * WebSocket client for student VSCode mode.
@@ -28,8 +53,11 @@ export class WebSocketClient {
   private readonly MAX_DELAY = 30000;
 
   private fileUpdateListeners: FileUpdateListener[] = [];
+  private cursorMoveListeners: CursorMoveListener[] = [];
   private connectedListeners: ConnectedListener[] = [];
   private disconnectedListeners: DisconnectedListener[] = [];
+  private attendanceConfirmedListeners: AttendanceConfirmedListener[] = [];
+  private ledgerSealedListeners: LedgerSealedListener[] = [];
 
   constructor(private readonly url: string) {}
 
@@ -55,16 +83,30 @@ export class WebSocketClient {
     this.ws.on('message', (data) => {
       try {
         const msg = JSON.parse(data.toString());
-        if (msg.type === 'connected') {
+        if (msg.type === MessageType.CONNECTED) {
           this.connectedListeners.forEach(l => l(msg.sessionId || ''));
-        } else if (msg.type === 'file_update' || msg.type === 'file_switch') {
+        } else if (msg.type === MessageType.FILE_UPDATE || msg.type === MessageType.FILE_SWITCH) {
           const update: FileUpdate = {
             filePath: msg.filePath || '',
             fileName: msg.fileName || 'untitled',
             language: msg.language || 'plaintext',
             content: msg.content ?? '',
+            cursorPosition: msg.cursorPosition,
+            selection: msg.selection,
           };
           this.fileUpdateListeners.forEach(l => l(update));
+        } else if (msg.type === MessageType.CURSOR_MOVE) {
+          this.cursorMoveListeners.forEach(l =>
+            l(msg.line, msg.character, msg.selection)
+          );
+        } else if (msg.type === MessageType.ATTENDANCE_CHALLENGE) {
+          this.handleAttendanceChallenge(msg.nonce);
+        } else if (msg.type === MessageType.ATTENDANCE_CONFIRMED) {
+          this.attendanceConfirmedListeners.forEach(l =>
+            l(msg.studentName || '', msg.status, msg.reason)
+          );
+        } else if (msg.type === MessageType.LEDGER_SEALED && msg.ledger) {
+          this.ledgerSealedListeners.forEach(l => l(msg.ledger as SealedLedger));
         }
       } catch (e) {
         console.error('WebSocketClient message error:', e);
@@ -100,6 +142,10 @@ export class WebSocketClient {
     this.fileUpdateListeners.push(listener);
   }
 
+  onCursorMove(listener: CursorMoveListener): void {
+    this.cursorMoveListeners.push(listener);
+  }
+
   onConnected(listener: ConnectedListener): void {
     this.connectedListeners.push(listener);
   }
@@ -108,8 +154,47 @@ export class WebSocketClient {
     this.disconnectedListeners.push(listener);
   }
 
+  onAttendanceConfirmed(listener: AttendanceConfirmedListener): void {
+    this.attendanceConfirmedListeners.push(listener);
+  }
+
+  onLedgerSealed(listener: LedgerSealedListener): void {
+    this.ledgerSealedListeners.push(listener);
+  }
+
   isConnected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  private handleAttendanceChallenge(nonce: string): void {
+    if (!nonce || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return;
+    }
+
+    const cfg = vscode.workspace.getConfiguration('classroomSync.student');
+    const studentName = cfg.get<string>('name', '').trim();
+    const studentId = cfg.get<string>('id', '').trim();
+    if (!studentName || !studentId) {
+      return;
+    }
+
+    const machineId = vscode.env.machineId;
+    const hmac = crypto
+      .createHmac('sha256', nonce)
+      .update(nonce + machineId + studentId)
+      .digest('hex');
+
+    this.ws.send(
+      JSON.stringify({
+        type: MessageType.ATTENDANCE_RESPONSE,
+        nonce,
+        studentName,
+        studentId,
+        machineId,
+        hmac,
+        timestamp: Date.now(),
+      })
+    );
   }
 
   private scheduleReconnect(): void {
