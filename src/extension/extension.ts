@@ -4,17 +4,20 @@ import { ConnectionPanel } from './ui/ConnectionPanel';
 import { WebSocketServer } from './server/WebSocketServer';
 import { AttendanceLedger } from './server/AttendanceLedger';
 import { LedgerOutbox } from './server/LedgerOutbox';
+import { DeviceRegistry } from './server/DeviceRegistry';
 import { getLocalNetworkIP, formatConnectionUrls } from './server/NetworkUtils';
 import { FileSyncManager } from './sync/FileSyncManager';
 import { WebSocketClient } from './client/WebSocketClient';
 import { VirtualDocumentProvider } from './client/VirtualDocumentProvider';
 import { DecorationManager } from './client/DecorationManager';
+import { DeviceIdentity } from './client/DeviceIdentity';
 
 let statusBar: StatusBarManager;
 let serverInstance: WebSocketServer | null = null;
 let fileSyncManager: FileSyncManager | null = null;
 let connectionPanel: ConnectionPanel | null = null;
 let ledgerOutputChannel: vscode.OutputChannel | null = null;
+let deviceRegistry: DeviceRegistry | null = null;
 
 let studentClient: WebSocketClient | null = null;
 let virtualDocProvider: VirtualDocumentProvider | null = null;
@@ -26,6 +29,8 @@ export function activate(context: vscode.ExtensionContext) {
 
   statusBar = new StatusBarManager();
   context.subscriptions.push(statusBar);
+
+  deviceRegistry = new DeviceRegistry(context.globalState);
 
   // Register virtual document providers for student mode (dual-pane)
   virtualDocProvider = new VirtualDocumentProvider();
@@ -63,6 +68,9 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('classroomSync.teacher.triggerAttendance', () => triggerAttendanceCheckIn())
   );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('classroomSync.teacher.resetDeviceBinding', () => resetDeviceBinding())
+  );
 
   // Student commands
   context.subscriptions.push(
@@ -99,7 +107,7 @@ async function startTeacherServer(context: vscode.ExtensionContext): Promise<voi
     const port = config.get<number>('server.port', 8765);
     const requireAuth = config.get<boolean>('server.requireAuth', false);
 
-    serverInstance = new WebSocketServer(port, requireAuth, context);
+    serverInstance = new WebSocketServer(port, requireAuth, context, deviceRegistry ?? undefined);
     serverInstance.setConnectionCountCallback((count) => {
       statusBar.setConnectionCount(count);
     });
@@ -332,6 +340,31 @@ function showLedgerOutput(): void {
 }
 
 // ---------------------------------------------------------------------------
+// Teacher: Reset a student's device binding
+// ---------------------------------------------------------------------------
+async function resetDeviceBinding(): Promise<void> {
+  if (!deviceRegistry) return;
+
+  const students = deviceRegistry.listStudents();
+  if (students.length === 0) {
+    vscode.window.showInformationMessage('No student devices have been registered yet.');
+    return;
+  }
+
+  const picked = await vscode.window.showQuickPick(students, {
+    canPickMany: true,
+    placeHolder: 'Select students whose registered device should be forgotten',
+    title: 'Reset Student Device Binding',
+  });
+  if (!picked || picked.length === 0) return;
+
+  picked.forEach((studentKey) => deviceRegistry?.unbind(studentKey));
+  vscode.window.showInformationMessage(
+    `Reset device binding for ${picked.length} student(s). Their next check-in registers the device they use.`
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Student: Profile & Connect
 // ---------------------------------------------------------------------------
 async function promptStudentProfile(forcePrompt: boolean): Promise<boolean> {
@@ -405,9 +438,19 @@ async function connectAsStudent(context: vscode.ExtensionContext): Promise<void>
 
   if (!url) return;
 
+  let identity: DeviceIdentity | undefined;
+  try {
+    identity = await DeviceIdentity.load(context.secrets);
+  } catch (err: any) {
+    vscode.window.showWarningMessage(
+      `Attendance check-in is unavailable on this device: could not store its signing key (${err?.message ?? err}). ` +
+        'You can still follow the teacher\'s code.'
+    );
+  }
+
   statusBar.showLoading('Connecting...');
 
-  studentClient = new WebSocketClient(url);
+  studentClient = new WebSocketClient(url, identity);
 
   studentClient.onConnected((sessionId) => {
     statusBar.setMode(Mode.STUDENT);
@@ -482,13 +525,20 @@ async function connectAsStudent(context: vscode.ExtensionContext): Promise<void>
   studentClient.onAttendanceConfirmed((_studentName, status, reason) => {
     if (status === 'accepted') {
       vscode.window.setStatusBarMessage('$(check) Classroom: Attendance verified', 5000);
-    } else if (reason === 'duplicate_machine') {
-      vscode.window.showWarningMessage(
-        'Attendance rejected: This device has already checked in another student for this session.'
-      );
-    } else {
-      vscode.window.showWarningMessage(`Attendance check-in rejected (${reason || 'unknown'}).`);
+      return;
     }
+    const explanations: Record<string, string> = {
+      duplicate_device: 'this device has already checked in another student for this session.',
+      duplicate_connection: 'this connection has already checked in another student for this session.',
+      student_already_checked_in: 'your student ID has already been checked in from another device.',
+      device_mismatch:
+        'your student ID is registered to a different device. Ask your teacher to reset your device binding.',
+      device_bound_to_other_student: 'this device is registered to a different student ID.',
+      expired_or_invalid_nonce: 'the check-in window had closed.',
+    };
+    vscode.window.showWarningMessage(
+      `Attendance rejected: ${explanations[reason ?? ''] ?? `check-in failed (${reason || 'unknown'}).`}`
+    );
   });
 
   studentClient.onLedgerSealed(async (ledger) => {
@@ -500,9 +550,11 @@ async function connectAsStudent(context: vscode.ExtensionContext): Promise<void>
     try {
       const attendanceDir = vscode.Uri.joinPath(context.globalStorageUri, 'attendance');
       await vscode.workspace.fs.createDirectory(attendanceDir);
+      // date and sessionId come from the network: keep them from escaping attendanceDir
+      const safe = (value: string) => String(value).replace(/[^A-Za-z0-9_-]/g, '_');
       const ledgerFile = vscode.Uri.joinPath(
         attendanceDir,
-        `${ledger.date}_${ledger.sessionId}.json`
+        `${safe(ledger.date)}_${safe(ledger.sessionId)}.json`
       );
       const data = Buffer.from(JSON.stringify(ledger, null, 2), 'utf-8');
       await vscode.workspace.fs.writeFile(ledgerFile, data);
