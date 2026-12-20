@@ -4,7 +4,7 @@ import * as vscode from 'vscode';
 import { nanoid } from 'nanoid';
 import { ConnectionManager } from './ConnectionManager';
 import { MessageBroker } from './MessageBroker';
-import { AttendanceEngine } from './AttendanceEngine';
+import { AttendanceEngine, DeviceBindingStore } from './AttendanceEngine';
 import { MessageType, AuthMessage } from '../types/messages';
 import { SessionConfig } from '../types/config';
 
@@ -25,7 +25,8 @@ export class WebSocketServer {
   constructor(
     private port: number,
     private requireAuth: boolean = false,
-    private extensionContext: vscode.ExtensionContext
+    private extensionContext: vscode.ExtensionContext,
+    private deviceBindings?: DeviceBindingStore
   ) {
     this.connectionManager = new ConnectionManager();
     this.messageBroker = new MessageBroker(this.connectionManager);
@@ -42,12 +43,12 @@ export class WebSocketServer {
         const sessionId = nanoid();
 
         // Initialize Attendance Engine
-        this.attendanceEngine = new AttendanceEngine(sessionId);
+        this.attendanceEngine = new AttendanceEngine(sessionId, this.deviceBindings);
 
         // Listen for student attendance responses
         this.messageBroker.onAttendanceResponse((clientId, response) => {
           if (!this.attendanceEngine) return;
-          const result = this.attendanceEngine.processResponse(response);
+          const result = this.attendanceEngine.processResponse(clientId, response);
           this.messageBroker.sendAttendanceConfirmed(
             clientId,
             response.studentName,

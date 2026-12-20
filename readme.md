@@ -18,10 +18,13 @@ Students view the shared code directly on their own laptop screens without havin
 
 ### 2. Automated Attendance & Distributed Ledger
 - **No Manual Roll Calls**: Attendance is collected automatically over the local LAN without disrupting the lecture.
-- **Strict "One Device, One Attendance"**: Each student's identity is cryptographically bound to their laptop's unique hardware identifier (`vscode.env.machineId`). If a student attempts to check in a friend using the same laptop, the server rejects the request.
+- **Signed Check-Ins**: On first use, each student's VS Code creates an Ed25519 key pair and keeps the private key in the OS keychain (VS Code `SecretStorage`). Every check-in is signed with it over the challenge nonce, session ID, name, student ID and machine ID, so a response can't be forged by anyone who merely saw the challenge.
+- **"One Device, One Attendance"**: Within a session, a device (its key), a machine ID, a WebSocket connection and a student ID can each be checked in only once.
+- **Device Binding Across Sessions**: The teacher's VS Code remembers the first device each student checks in from (trust on first use). From then on, that student can only check in from that device, and that device only as that student. If a student changes laptops, the teacher runs **Classroom: Reset Student Device Binding (Teacher)**. Limit: the very first check-in for a student ID is trusted as-is, so a student who has never checked in can be claimed from another device. Their real device is then rejected with a clear message, which surfaces the problem.
 - **Randomized Check-In**: The server triggers a silent attendance challenge at an unpredictable moment during the lecture. Only students whose laptops are actively connected and running VS Code are verified as present.
 - **"Everyone Carries the Ledger" (Distributed Cryptographic Storage)**:
-  - Each check-in is linked using an append-only $\text{SHA-256}$ hash chain.
+  - Each check-in is linked using an append-only $\text{SHA-256}$ hash chain. Each entry's hash covers every field (including the student name and the device's signature), and the seal hash covers the session ID, date, teacher hash, seal time and every entry hash.
+  - Anyone holding the ledger can re-verify it, including each device signature.
   - When attendance is finalized, the server silently broadcasts the sealed ledger to **every connected student's laptop**.
   - Every student's VS Code stores a local, tamper-evident digital copy of the day's attendance block for proof-of-attendance and disaster recovery (if the teacher's laptop is lost or damaged).
 
@@ -102,6 +105,7 @@ To run and debug the extension:
 | `classroomSync.teacher.showConnection` | Teacher | Reveal the connection panel with live student count & ledger status. |
 | `classroomSync.teacher.triggerAttendance` | Teacher | Trigger an immediate attendance challenge check-in. |
 | `classroomSync.teacher.configureFiles` | Teacher | Manage file exclusion patterns. |
+| `classroomSync.teacher.resetDeviceBinding` | Teacher | Forget the registered device for selected students (e.g. after a laptop change). |
 | `classroomSync.student.connect` | Student | Connect to a teacher's session using their WebSocket URL. |
 | `classroomSync.student.disconnect` | Student | Disconnect from the current session. |
 | `classroomSync.student.copyToWorkspace` | Student | Save the currently received code into the local workspace. |

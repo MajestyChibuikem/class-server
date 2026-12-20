@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
-import * as crypto from 'crypto';
 import { WebSocket } from 'ws';
 import { MessageType, SealedLedger } from '../types/messages';
+import { DeviceIdentity } from './DeviceIdentity';
 
 export interface FileUpdate {
   filePath: string;
@@ -59,7 +59,11 @@ export class WebSocketClient {
   private attendanceConfirmedListeners: AttendanceConfirmedListener[] = [];
   private ledgerSealedListeners: LedgerSealedListener[] = [];
 
-  constructor(private readonly url: string) {}
+  /**
+   * @param identity This device's signing key. Without one the client still
+   *   receives code but cannot answer attendance challenges.
+   */
+  constructor(private readonly url: string, private readonly identity?: DeviceIdentity) {}
 
   /**
    * Connect to the teacher's WebSocket server.
@@ -100,7 +104,7 @@ export class WebSocketClient {
             l(msg.line, msg.character, msg.selection)
           );
         } else if (msg.type === MessageType.ATTENDANCE_CHALLENGE) {
-          this.handleAttendanceChallenge(msg.nonce);
+          this.handleAttendanceChallenge(msg.nonce, msg.sessionId);
         } else if (msg.type === MessageType.ATTENDANCE_CONFIRMED) {
           this.attendanceConfirmedListeners.forEach(l =>
             l(msg.studentName || '', msg.status, msg.reason)
@@ -166,8 +170,12 @@ export class WebSocketClient {
     return this.ws?.readyState === WebSocket.OPEN;
   }
 
-  private handleAttendanceChallenge(nonce: string): void {
-    if (!nonce || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+  private handleAttendanceChallenge(nonce: string, sessionId: string): void {
+    if (
+      typeof nonce !== 'string' || !nonce ||
+      typeof sessionId !== 'string' || !sessionId ||
+      !this.identity || !this.ws || this.ws.readyState !== WebSocket.OPEN
+    ) {
       return;
     }
 
@@ -179,19 +187,24 @@ export class WebSocketClient {
     }
 
     const machineId = vscode.env.machineId;
-    const hmac = crypto
-      .createHmac('sha256', nonce)
-      .update(nonce + machineId + studentId)
-      .digest('hex');
+    const { publicKey, signature } = this.identity.sign({
+      nonce,
+      sessionId,
+      studentName,
+      studentId,
+      machineId,
+    });
 
     this.ws.send(
       JSON.stringify({
         type: MessageType.ATTENDANCE_RESPONSE,
         nonce,
+        sessionId,
         studentName,
         studentId,
         machineId,
-        hmac,
+        publicKey,
+        signature,
         timestamp: Date.now(),
       })
     );

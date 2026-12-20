@@ -1,5 +1,17 @@
 import * as crypto from 'crypto';
 import { LedgerEntry, SealedLedger } from '../types/messages';
+import {
+  LEDGER_VERSION,
+  computeEntryHash,
+  computeSealHash,
+  deviceFingerprint,
+  verifyCheckInClaim,
+} from '../shared/attendanceCrypto';
+
+/**
+ * The fields of a verified check-in that the ledger records.
+ */
+export type LedgerEntryInput = Omit<LedgerEntry, 'index' | 'timestamp' | 'prevHash' | 'hash'>;
 
 /**
  * Append-only SHA-256 cryptographic hash chain for attendance.
@@ -12,33 +24,14 @@ export class AttendanceLedger {
   /**
    * Append a new verified check-in to the hash chain.
    */
-  append(
-    studentName: string,
-    studentId: string,
-    machineId: string,
-    sessionId: string
-  ): LedgerEntry {
-    const prevHash =
-      this.entries.length > 0
-        ? this.entries[this.entries.length - 1].hash
-        : AttendanceLedger.GENESIS_HASH;
-
-    const index = this.entries.length;
-    const timestamp = Date.now();
-    const dataToHash = `${prevHash}:${index}:${studentId}:${machineId}:${timestamp}:${sessionId}`;
-    const hash = crypto.createHash('sha256').update(dataToHash).digest('hex');
-
-    const entry: LedgerEntry = {
-      index,
-      timestamp,
-      studentName,
-      studentId,
-      machineId,
-      sessionId,
-      prevHash,
-      hash,
+  append(input: LedgerEntryInput): LedgerEntry {
+    const unhashed: Omit<LedgerEntry, 'hash'> = {
+      ...input,
+      index: this.entries.length,
+      timestamp: Date.now(),
+      prevHash: this.getLatestHash(),
     };
-
+    const entry: LedgerEntry = { ...unhashed, hash: computeEntryHash(unhashed) };
     this.entries.push(entry);
     return entry;
   }
@@ -70,56 +63,65 @@ export class AttendanceLedger {
    * Seal the ledger upon session completion.
    */
   seal(sessionId: string, teacherMachineId: string): SealedLedger {
-    const teacherHash = crypto.createHash('sha256').update(teacherMachineId).digest('hex');
-    const sealHash = crypto
-      .createHash('sha256')
-      .update(JSON.stringify(this.entries))
-      .digest('hex');
-
-    return {
+    const unsealed: Omit<SealedLedger, 'sealHash'> = {
+      version: LEDGER_VERSION,
       sessionId,
       date: new Date().toISOString().split('T')[0],
-      teacherHash,
+      teacherHash: crypto.createHash('sha256').update(teacherMachineId).digest('hex'),
       entries: [...this.entries],
-      sealHash,
       sealedAt: Date.now(),
     };
+    return { ...unsealed, sealHash: computeSealHash(unsealed) };
   }
 
   /**
-   * Verify the integrity of a sealed ledger.
-   * Checks both the root sealHash and every intermediate block link in the hash chain.
+   * Verify the integrity of a sealed ledger:
+   * - the seal hash covers the metadata and every entry hash,
+   * - each entry links to the previous one and its hash covers all its fields,
+   * - each entry carries a valid signature from the device that checked in.
    */
   static verify(sealed: SealedLedger): boolean {
-    if (!sealed || !Array.isArray(sealed.entries)) {
+    if (!sealed || sealed.version !== LEDGER_VERSION || !Array.isArray(sealed.entries)) {
       return false;
     }
 
-    // 1. Verify root sealHash
-    const expectedSeal = crypto
-      .createHash('sha256')
-      .update(JSON.stringify(sealed.entries))
-      .digest('hex');
-    if (expectedSeal !== sealed.sealHash) {
+    const { sealHash, ...unsealed } = sealed;
+    if (computeSealHash(unsealed) !== sealHash) {
       return false;
     }
 
-    // 2. Verify genesis and sequential hash link of each block
     for (let i = 0; i < sealed.entries.length; i++) {
       const entry = sealed.entries[i];
-      if (entry.index !== i) {
+      if (!entry || entry.index !== i || entry.sessionId !== sealed.sessionId) {
         return false;
       }
 
-      const expectedPrev =
-        i === 0 ? AttendanceLedger.GENESIS_HASH : sealed.entries[i - 1].hash;
+      const expectedPrev = i === 0 ? AttendanceLedger.GENESIS_HASH : sealed.entries[i - 1].hash;
       if (entry.prevHash !== expectedPrev) {
         return false;
       }
 
-      const dataToHash = `${entry.prevHash}:${entry.index}:${entry.studentId}:${entry.machineId}:${entry.timestamp}:${entry.sessionId}`;
-      const expectedHash = crypto.createHash('sha256').update(dataToHash).digest('hex');
-      if (entry.hash !== expectedHash) {
+      const { hash, ...unhashed } = entry;
+      if (computeEntryHash(unhashed) !== hash) {
+        return false;
+      }
+
+      if (typeof entry.publicKey !== 'string' || deviceFingerprint(entry.publicKey) !== entry.deviceId) {
+        return false;
+      }
+
+      const signed = verifyCheckInClaim(
+        {
+          nonce: entry.nonce,
+          sessionId: entry.sessionId,
+          studentName: entry.studentName,
+          studentId: entry.studentId,
+          machineId: entry.machineId,
+          publicKey: entry.publicKey,
+        },
+        entry.signature
+      );
+      if (!signed) {
         return false;
       }
     }

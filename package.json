@@ -58,6 +58,11 @@
         "icon": "$(checklist)"
       },
       {
+        "command": "classroomSync.teacher.resetDeviceBinding",
+        "title": "Classroom: Reset Student Device Binding (Teacher)",
+        "icon": "$(discard)"
+      },
+      {
         "command": "classroomSync.student.updateProfile",
         "title": "Classroom: Update Student Profile (Student)",
         "icon": "$(account)"

@@ -143,10 +143,14 @@ export interface AttendanceChallengeMessage extends BaseMessage {
 export interface AttendanceResponseMessage extends BaseMessage {
   type: MessageType.ATTENDANCE_RESPONSE;
   nonce: string;
+  sessionId: string;
   studentName: string;
   studentId: string;
   machineId: string;
-  hmac: string;
+  /** Device's Ed25519 public key, base64-encoded SPKI DER. */
+  publicKey: string;
+  /** Base64 Ed25519 signature over the check-in claim (see attendanceCrypto). */
+  signature: string;
 }
 
 /**
@@ -168,6 +172,14 @@ export interface LedgerEntry {
   studentName: string;
   studentId: string;
   machineId: string;
+  /** SHA-256 fingerprint of the device's public key. */
+  deviceId: string;
+  /** Device's Ed25519 public key, base64-encoded SPKI DER. */
+  publicKey: string;
+  /** Challenge nonce the device signed. */
+  nonce: string;
+  /** Device's signature over the check-in claim, so anyone can re-verify it. */
+  signature: string;
   sessionId: string;
   prevHash: string;
   hash: string;
@@ -177,6 +189,8 @@ export interface LedgerEntry {
  * Cryptographically sealed session ledger
  */
 export interface SealedLedger {
+  /** Ledger format version; see LEDGER_VERSION. */
+  version: number;
   sessionId: string;
   date: string;
   teacherHash: string;
