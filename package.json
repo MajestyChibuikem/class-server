@@ -63,11 +63,32 @@
         "icon": "$(discard)"
       },
       {
+        "command": "classroomSync.student.showCode",
+        "title": "Classroom: Show Teacher's Code (Student)",
+        "icon": "$(eye)"
+      },
+      {
+        "command": "classroomSync.student.menu",
+        "title": "Classroom: Student Options"
+      },
+      {
+        "command": "classroomSync.menu",
+        "title": "Classroom: Start Teaching or Join a Class"
+      },
+      {
         "command": "classroomSync.student.updateProfile",
         "title": "Classroom: Update Student Profile (Student)",
         "icon": "$(account)"
       }
     ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "classroomSync.student.menu",
+          "when": "false"
+        }
+      ]
+    },
     "configuration": {
       "title": "Classroom Code Sync",
       "properties": {
@@ -86,7 +107,7 @@
         "classroomSync.sync.debounceMs": {
           "type": "number",
           "default": 500,
-          "description": "Debounce delay for file changes in milliseconds",
+          "description": "While the teacher types, send the file to students at most this often (milliseconds)",
           "minimum": 100,
           "maximum": 5000
         },

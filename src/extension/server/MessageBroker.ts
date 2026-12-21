@@ -58,7 +58,8 @@ export class MessageBroker {
     selection?: {
       anchor: { line: number; character: number };
       active: { line: number; character: number };
-    }
+    },
+    languageId?: string
   ): void {
     const message: FileUpdateMessage = {
       type: MessageType.FILE_UPDATE,
@@ -66,6 +67,7 @@ export class MessageBroker {
       filePath,
       fileName,
       language,
+      languageId,
       content,
       cursorPosition,
       selection,
@@ -85,7 +87,8 @@ export class MessageBroker {
     selection?: {
       anchor: { line: number; character: number };
       active: { line: number; character: number };
-    }
+    },
+    languageId?: string
   ): void {
     const message: FileSwitchMessage = {
       type: MessageType.FILE_SWITCH,
@@ -93,6 +96,7 @@ export class MessageBroker {
       filePath,
       fileName,
       language,
+      languageId,
       content,
       cursorPosition,
       selection,

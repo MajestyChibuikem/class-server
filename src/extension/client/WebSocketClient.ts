@@ -7,6 +7,7 @@ export interface FileUpdate {
   filePath: string;
   fileName: string;
   language: string;
+  languageId?: string;
   content: string;
   cursorPosition?: {
     line: number;
@@ -29,7 +30,11 @@ export type CursorMoveListener = (
 
 type FileUpdateListener = (update: FileUpdate) => void;
 type ConnectedListener = (sessionId: string) => void;
-type DisconnectedListener = () => void;
+/**
+ * @param willRetry True if the client will try to reconnect by itself.
+ */
+type DisconnectedListener = (willRetry: boolean) => void;
+type SessionEndedListener = (message: string) => void;
 type AttendanceConfirmedListener = (
   studentName: string,
   status: 'accepted' | 'rejected',
@@ -47,6 +52,7 @@ export class WebSocketClient {
   private pingTimer?: NodeJS.Timeout;
   private reconnectAttempts = 0;
   private disposed = false;
+  private sessionEnded = false;
 
   private readonly MAX_RECONNECT = 20;
   private readonly BASE_DELAY = 1000;
@@ -58,6 +64,7 @@ export class WebSocketClient {
   private disconnectedListeners: DisconnectedListener[] = [];
   private attendanceConfirmedListeners: AttendanceConfirmedListener[] = [];
   private ledgerSealedListeners: LedgerSealedListener[] = [];
+  private sessionEndedListeners: SessionEndedListener[] = [];
 
   /**
    * @param identity This device's signing key. Without one the client still
@@ -94,6 +101,7 @@ export class WebSocketClient {
             filePath: msg.filePath || '',
             fileName: msg.fileName || 'untitled',
             language: msg.language || 'plaintext',
+            languageId: typeof msg.languageId === 'string' ? msg.languageId : undefined,
             content: msg.content ?? '',
             cursorPosition: msg.cursorPosition,
             selection: msg.selection,
@@ -111,6 +119,10 @@ export class WebSocketClient {
           );
         } else if (msg.type === MessageType.LEDGER_SEALED && msg.ledger) {
           this.ledgerSealedListeners.forEach(l => l(msg.ledger as SealedLedger));
+        } else if (msg.type === MessageType.SERVER_CLOSING) {
+          // The teacher ended the session on purpose: don't keep reconnecting.
+          this.sessionEnded = true;
+          this.sessionEndedListeners.forEach(l => l(msg.message || 'The teacher ended the session.'));
         }
       } catch (e) {
         console.error('WebSocketClient message error:', e);
@@ -119,10 +131,11 @@ export class WebSocketClient {
 
     this.ws.on('close', () => {
       this.clearPing();
-      if (!this.disposed) {
-        this.disconnectedListeners.forEach(l => l());
-        this.scheduleReconnect();
+      if (this.disposed) {
+        return;
       }
+      const willRetry = !this.sessionEnded && this.scheduleReconnect();
+      this.disconnectedListeners.forEach(l => l(willRetry));
     });
 
     this.ws.on('error', (err) => {
@@ -166,8 +179,24 @@ export class WebSocketClient {
     this.ledgerSealedListeners.push(listener);
   }
 
+  onSessionEnded(listener: SessionEndedListener): void {
+    this.sessionEndedListeners.push(listener);
+  }
+
   isConnected(): boolean {
     return this.ws?.readyState === WebSocket.OPEN;
+  }
+
+  /**
+   * True while connected, connecting or waiting to reconnect; false once the
+   * session ended, reconnecting gave up, or disconnect() was called.
+   */
+  isActive(): boolean {
+    if (this.disposed || this.sessionEnded) {
+      return false;
+    }
+    const state = this.ws?.readyState;
+    return state === WebSocket.OPEN || state === WebSocket.CONNECTING || this.reconnectTimer !== undefined;
   }
 
   private handleAttendanceChallenge(nonce: string, sessionId: string): void {
@@ -210,13 +239,18 @@ export class WebSocketClient {
     );
   }
 
-  private scheduleReconnect(): void {
-    if (this.reconnectAttempts >= this.MAX_RECONNECT) return;
+  /**
+   * @returns false if the client has given up reconnecting.
+   */
+  private scheduleReconnect(): boolean {
+    if (this.reconnectAttempts >= this.MAX_RECONNECT) return false;
     const delay = Math.min(this.BASE_DELAY * Math.pow(1.5, this.reconnectAttempts), this.MAX_DELAY);
     this.reconnectAttempts++;
     this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
       if (!this.disposed) this.connect();
     }, delay);
+    return true;
   }
 
   private startPing(): void {

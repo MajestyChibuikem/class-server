@@ -125,18 +125,27 @@ export class FileSyncManager {
       return;
     }
 
-    // Clear existing debounce timer
+    // Throttle, don't debounce: while the teacher keeps typing, students still
+    // get the file every `debounceMs`, instead of only once typing pauses.
+    // A pending timer already covers this change.
     if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
+      return;
     }
 
-    // Get debounce delay from configuration
     const config = vscode.workspace.getConfiguration('classroomSync.sync');
     const debounceMs = config.get<number>('debounceMs', 500);
 
-    // Debounce file updates
+    // A cursor move queued before this edit would now be out of date.
+    if (this.cursorThrottleTimer) {
+      clearTimeout(this.cursorThrottleTimer);
+      this.cursorThrottleTimer = undefined;
+    }
+
     this.debounceTimer = setTimeout(async () => {
-      await this.syncFileUpdate(this.currentDocument!);
+      this.debounceTimer = undefined;
+      if (this.currentDocument) {
+        await this.syncFileUpdate(this.currentDocument);
+      }
     }, debounceMs);
   }
 
@@ -153,6 +162,12 @@ export class FileSyncManager {
     }
 
     if (!this.shouldSyncFile(event.textEditor.document)) {
+      return;
+    }
+
+    // Students don't have the latest edits yet. A cursor position now would
+    // point into text they can't see; the pending file update carries it.
+    if (this.debounceTimer) {
       return;
     }
 
@@ -228,7 +243,8 @@ export class FileSyncManager {
         fileInfo.language,
         fileInfo.content,
         cursorPosition,
-        selection
+        selection,
+        fileInfo.languageId
       );
     } catch (error) {
       console.error('Error syncing file switch:', error);
@@ -277,7 +293,8 @@ export class FileSyncManager {
         fileInfo.language,
         fileInfo.content,
         cursorPosition,
-        selection
+        selection,
+        fileInfo.languageId
       );
     } catch (error) {
       console.error('Error syncing file update:', error);

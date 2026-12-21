@@ -11,6 +11,8 @@ import { WebSocketClient } from './client/WebSocketClient';
 import { VirtualDocumentProvider } from './client/VirtualDocumentProvider';
 import { DecorationManager } from './client/DecorationManager';
 import { DeviceIdentity } from './client/DeviceIdentity';
+import { StudentView } from './client/StudentView';
+import { normalizeTeacherUrl } from './client/teacherUrl';
 
 let statusBar: StatusBarManager;
 let serverInstance: WebSocketServer | null = null;
@@ -22,7 +24,9 @@ let deviceRegistry: DeviceRegistry | null = null;
 let studentClient: WebSocketClient | null = null;
 let virtualDocProvider: VirtualDocumentProvider | null = null;
 let decorationManager: DecorationManager | null = null;
-let lastFileUpdate: { content: string; language: string; fileName: string } | null = null;
+let studentView: StudentView | null = null;
+
+const LAST_TEACHER_URL_KEY = 'classroomSync.student.lastUrl';
 
 export function activate(context: vscode.ExtensionContext) {
   console.log('Classroom Code Sync extension is now active');
@@ -35,6 +39,7 @@ export function activate(context: vscode.ExtensionContext) {
   // Register virtual document providers for student mode (dual-pane)
   virtualDocProvider = new VirtualDocumentProvider();
   decorationManager = new DecorationManager();
+  studentView = new StudentView(virtualDocProvider, decorationManager);
 
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider(
@@ -49,7 +54,8 @@ export function activate(context: vscode.ExtensionContext) {
       VirtualDocumentProvider.scheme,
       virtualDocProvider
     ),
-    { dispose: () => decorationManager?.dispose() }
+    { dispose: () => decorationManager?.dispose() },
+    { dispose: () => studentView?.dispose() }
   );
 
   // Teacher commands
@@ -74,7 +80,18 @@ export function activate(context: vscode.ExtensionContext) {
 
   // Student commands
   context.subscriptions.push(
-    vscode.commands.registerCommand('classroomSync.student.connect', () => connectAsStudent(context))
+    vscode.commands.registerCommand('classroomSync.student.connect', (address?: unknown) =>
+      connectAsStudent(context, typeof address === 'string' ? normalizeTeacherUrl(address) ?? undefined : undefined)
+    )
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('classroomSync.student.showCode', () => showTeacherCode())
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('classroomSync.student.menu', () => showStudentMenu(context))
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('classroomSync.menu', () => showMainMenu())
   );
   context.subscriptions.push(
     vscode.commands.registerCommand('classroomSync.student.disconnect', () => disconnectStudent())
@@ -91,10 +108,11 @@ export function activate(context: vscode.ExtensionContext) {
 // Teacher: Start
 // ---------------------------------------------------------------------------
 async function startTeacherServer(context: vscode.ExtensionContext): Promise<void> {
-  if (studentClient) {
+  if (studentClient?.isActive()) {
     vscode.window.showWarningMessage('Disconnect from student mode first.');
     return;
   }
+  releaseStudentClient();
   if (serverInstance) {
     vscode.window.showInformationMessage('Teaching session already running.');
     return;
@@ -411,32 +429,46 @@ async function promptStudentProfile(forcePrompt: boolean): Promise<boolean> {
   return true;
 }
 
-async function connectAsStudent(context: vscode.ExtensionContext): Promise<void> {
+async function connectAsStudent(context: vscode.ExtensionContext, presetUrl?: string): Promise<void> {
   if (serverInstance) {
     vscode.window.showWarningMessage('Stop the teaching session first.');
     return;
   }
-  if (studentClient) {
-    vscode.window.showInformationMessage('Already connected to a session.');
+  if (studentClient?.isActive()) {
+    const choice = await vscode.window.showInformationMessage(
+      'You are already connected to a class.',
+      'Show Code',
+      'Disconnect'
+    );
+    if (choice === 'Show Code') await showTeacherCode();
+    if (choice === 'Disconnect') await disconnectStudent();
     return;
   }
+  // A client that gave up or whose session ended is replaced by the new one.
+  releaseStudentClient();
 
   const profileReady = await promptStudentProfile(false);
   if (!profileReady) {
     return;
   }
 
-  const url = await vscode.window.showInputBox({
-    prompt: 'Enter teacher WebSocket URL',
-    placeHolder: 'ws://192.168.1.x:8765',
-    validateInput: (v) => {
-      if (!v) return 'URL is required';
-      if (!v.startsWith('ws://') && !v.startsWith('wss://')) return 'Must start with ws:// or wss://';
-      return null;
-    },
-  });
-
-  if (!url) return;
+  let url = presetUrl;
+  if (!url) {
+    const lastUrl = context.globalState.get<string>(LAST_TEACHER_URL_KEY, '');
+    const input = await vscode.window.showInputBox({
+      title: 'Join a Class',
+      prompt: "Enter the address shown on the teacher's screen",
+      placeHolder: '192.168.1.50:8765',
+      value: lastUrl,
+      ignoreFocusOut: true,
+      validateInput: (v) =>
+        normalizeTeacherUrl(v) ? null : 'Enter an address like 192.168.1.50:8765 or http://192.168.1.50:8765',
+    });
+    if (!input) return;
+    url = normalizeTeacherUrl(input) ?? undefined;
+    if (!url) return;
+  }
+  await context.globalState.update(LAST_TEACHER_URL_KEY, url);
 
   let identity: DeviceIdentity | undefined;
   try {
@@ -448,81 +480,77 @@ async function connectAsStudent(context: vscode.ExtensionContext): Promise<void>
     );
   }
 
-  statusBar.showLoading('Connecting...');
+  studentView?.reset();
+  statusBar.setMode(Mode.STUDENT);
+  statusBar.setStudentState('connecting');
 
-  studentClient = new WebSocketClient(url, identity);
+  const client = new WebSocketClient(url, identity);
+  studentClient = client;
+  const teacherUrl = url;
+  let everConnected = false;
+  let warnedUnreachable = false;
+  let sessionEnded = false;
+  // Ignore events from a client that has since been replaced.
+  const isCurrent = () => studentClient === client;
 
-  studentClient.onConnected((sessionId) => {
-    statusBar.setMode(Mode.STUDENT);
-    statusBar.setConnected(true);
-    vscode.window.showInformationMessage(`Connected to teaching session${sessionId ? ` (${sessionId})` : ''}.`);
+  client.onConnected(() => {
+    if (!isCurrent()) return;
+    statusBar.setStudentState('connected');
+    const current = studentView?.getCurrentFile();
+    if (current) statusBar.setStudentFile(current.fileName);
+    if (everConnected) {
+      vscode.window.setStatusBarMessage('$(check) Classroom: Reconnected', 4000);
+    } else {
+      vscode.window.showInformationMessage(
+        "Joined the class. The teacher's code will open here when they start sharing."
+      );
+    }
+    everConnected = true;
   });
 
-  studentClient.onDisconnected(() => {
-    statusBar.setConnected(false);
-  });
-
-  studentClient.onFileUpdate(async (update) => {
-    lastFileUpdate = { content: update.content, language: update.language, fileName: update.fileName };
-
-    if (virtualDocProvider) {
-      virtualDocProvider.update(update.content, update.language, update.fileName);
-
-      try {
-        const totalUriStr = virtualDocProvider.totalUri.toString();
-        const focusUriStr = virtualDocProvider.focusUri.toString();
-
-        const existingTotal = vscode.window.visibleTextEditors.find(
-          (e) => e.document.uri.toString() === totalUriStr
+  client.onDisconnected((willRetry) => {
+    if (!isCurrent() || sessionEnded) return;
+    if (willRetry) {
+      statusBar.setStudentState(everConnected ? 'reconnecting' : 'connecting');
+      if (!everConnected && !warnedUnreachable) {
+        warnedUnreachable = true;
+        vscode.window.showWarningMessage(
+          `Can't reach the teacher at ${teacherUrl} yet. Still trying. Check the address and that you're on the same Wi-Fi.`
         );
-        if (!existingTotal) {
-          const totalDoc = await vscode.workspace.openTextDocument(virtualDocProvider.totalUri);
-          await vscode.window.showTextDocument(totalDoc, {
-            viewColumn: vscode.ViewColumn.One,
-            preserveFocus: true,
-            preview: false,
-          });
-        }
-
-        let focusEditor = vscode.window.visibleTextEditors.find(
-          (e) => e.document.uri.toString() === focusUriStr
-        );
-        if (!focusEditor) {
-          const focusDoc = await vscode.workspace.openTextDocument(virtualDocProvider.focusUri);
-          focusEditor = await vscode.window.showTextDocument(focusDoc, {
-            viewColumn: vscode.ViewColumn.Two,
-            preserveFocus: true,
-            preview: false,
-          });
-        }
-
-        // Apply cursor line & selection if provided
-        if (focusEditor && update.cursorPosition && decorationManager) {
-          decorationManager.apply(
-            focusEditor,
-            update.cursorPosition.line,
-            update.cursorPosition.character,
-            update.selection
-          );
-        }
-      } catch (err) {
-        console.error('Error opening dual-pane student documents:', err);
       }
+      return;
     }
+    statusBar.setStudentState('disconnected');
+    studentView?.clearDecorations();
+    vscode.window
+      .showWarningMessage('Lost the connection to the teacher.', 'Reconnect')
+      .then((choice) => {
+        if (choice === 'Reconnect') void connectAsStudent(context, teacherUrl);
+      });
   });
 
-  studentClient.onCursorMove((line, character, selection) => {
-    if (!virtualDocProvider || !decorationManager) return;
-    const focusUriStr = virtualDocProvider.focusUri.toString();
-    const focusEditor = vscode.window.visibleTextEditors.find(
-      (e) => e.document.uri.toString() === focusUriStr
+  client.onSessionEnded(() => {
+    if (!isCurrent()) return;
+    sessionEnded = true;
+    statusBar.setStudentState('ended');
+    studentView?.clearDecorations();
+    vscode.window.showInformationMessage(
+      "The teacher ended the session. The last code stays open; use 'Copy Current File to Workspace' to keep it."
     );
-    if (focusEditor) {
-      decorationManager.apply(focusEditor, line, character, selection);
-    }
   });
 
-  studentClient.onAttendanceConfirmed((_studentName, status, reason) => {
+  client.onFileUpdate((update) => {
+    if (!isCurrent()) return;
+    statusBar.setStudentFile(update.fileName);
+    void studentView?.showFile(update);
+  });
+
+  client.onCursorMove((line, character, selection) => {
+    if (!isCurrent()) return;
+    studentView?.moveCursor(line, character, selection);
+  });
+
+  client.onAttendanceConfirmed((_studentName, status, reason) => {
     if (status === 'accepted') {
       vscode.window.setStatusBarMessage('$(check) Classroom: Attendance verified', 5000);
       return;
@@ -541,7 +569,7 @@ async function connectAsStudent(context: vscode.ExtensionContext): Promise<void>
     );
   });
 
-  studentClient.onLedgerSealed(async (ledger) => {
+  client.onLedgerSealed(async (ledger) => {
     if (!AttendanceLedger.verify(ledger)) {
       vscode.window.showWarningMessage('Received attendance ledger failed cryptographic verification!');
       return;
@@ -567,7 +595,7 @@ async function connectAsStudent(context: vscode.ExtensionContext): Promise<void>
     }
   });
 
-  studentClient.connect();
+  client.connect();
 }
 
 // ---------------------------------------------------------------------------
@@ -575,29 +603,85 @@ async function connectAsStudent(context: vscode.ExtensionContext): Promise<void>
 // ---------------------------------------------------------------------------
 async function disconnectStudent(): Promise<void> {
   if (!studentClient) {
-    vscode.window.showInformationMessage('Not connected to any session.');
+    vscode.window.showInformationMessage('Not connected to any class.');
     return;
   }
 
-  if (decorationManager) {
-    const focusUriStr = virtualDocProvider?.focusUri.toString();
-    const focusEditor = vscode.window.visibleTextEditors.find(
-      (e) => e.document.uri.toString() === focusUriStr
-    );
-    decorationManager.clear(focusEditor);
-  }
+  releaseStudentClient();
+  statusBar.setMode(Mode.INACTIVE);
+  vscode.window.showInformationMessage(
+    "Left the class. The teacher's last code stays open until you close it."
+  );
+}
 
+/**
+ * Stop and forget the current student client, if any.
+ */
+function releaseStudentClient(): void {
+  if (!studentClient) return;
   studentClient.disconnect();
   studentClient = null;
-  lastFileUpdate = null;
-  statusBar.setMode(Mode.INACTIVE);
-  vscode.window.showInformationMessage('Disconnected from teaching session.');
+  studentView?.clearDecorations();
+}
+
+// ---------------------------------------------------------------------------
+// Student: Show code & menus
+// ---------------------------------------------------------------------------
+async function showTeacherCode(): Promise<void> {
+  if (!studentView?.getCurrentFile()) {
+    vscode.window.showInformationMessage(
+      studentClient?.isActive()
+        ? "The teacher hasn't shared a file yet. It will open here when they do."
+        : 'Join a class first.'
+    );
+    return;
+  }
+  await studentView.open();
+}
+
+async function showStudentMenu(context: vscode.ExtensionContext): Promise<void> {
+  const active = studentClient?.isActive() ?? false;
+  const hasCode = !!studentView?.getCurrentFile();
+  const lastUrl = context.globalState.get<string>(LAST_TEACHER_URL_KEY, '');
+
+  type Item = vscode.QuickPickItem & { run: () => unknown };
+  const items: Item[] = [];
+  if (hasCode) {
+    items.push({ label: "$(eye) Show Teacher's Code", run: () => showTeacherCode() });
+    items.push({ label: '$(save) Copy Current File to Workspace', run: () => copyToWorkspace() });
+  }
+  if (active) {
+    items.push({ label: '$(debug-disconnect) Leave Class', run: () => disconnectStudent() });
+  } else {
+    if (lastUrl) {
+      items.push({ label: '$(refresh) Reconnect', description: lastUrl, run: () => connectAsStudent(context, lastUrl) });
+    }
+    items.push({ label: '$(plug) Join a Different Class', run: () => connectAsStudent(context) });
+  }
+  items.push({ label: '$(account) Update My Name / Student ID', run: () => promptStudentProfile(true) });
+
+  const picked = await vscode.window.showQuickPick(items, { title: 'Classroom', placeHolder: 'Choose an action' });
+  await picked?.run();
+}
+
+async function showMainMenu(): Promise<void> {
+  const picked = await vscode.window.showQuickPick(
+    [
+      { label: '$(plug) Join a Class', description: 'Student', command: 'classroomSync.student.connect' },
+      { label: '$(broadcast) Start Teaching', description: 'Teacher', command: 'classroomSync.teacher.startServer' },
+    ],
+    { title: 'Classroom Sync', placeHolder: 'What would you like to do?' }
+  );
+  if (picked) {
+    await vscode.commands.executeCommand(picked.command);
+  }
 }
 
 // ---------------------------------------------------------------------------
 // Student: Copy to workspace
 // ---------------------------------------------------------------------------
 async function copyToWorkspace(): Promise<void> {
+  const lastFileUpdate = studentView?.getCurrentFile();
   if (!lastFileUpdate) {
     vscode.window.showWarningMessage('No code received yet. Connect and wait for the teacher to share a file.');
     return;
@@ -640,6 +724,7 @@ export function deactivate() {
     serverInstance = null;
   }
   if (studentClient) { studentClient.disconnect(); studentClient = null; }
+  if (studentView) { studentView.dispose(); studentView = null; }
   if (virtualDocProvider) { virtualDocProvider.dispose(); virtualDocProvider = null; }
   if (decorationManager) { decorationManager.dispose(); decorationManager = null; }
   if (ledgerOutputChannel) { ledgerOutputChannel.dispose(); ledgerOutputChannel = null; }
