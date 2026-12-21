@@ -45,7 +45,10 @@ export interface FileUpdateMessage extends BaseMessage {
   type: MessageType.FILE_UPDATE;
   filePath: string;
   fileName: string;
+  /** Language name for the browser page's highlighter (e.g. "typescript"). */
   language: string;
+  /** VS Code language ID (e.g. "typescriptreact"), for VS Code students. */
+  languageId?: string;
   content: string;
   cursorPosition?: {
     line: number;
@@ -64,7 +67,10 @@ export interface FileSwitchMessage extends BaseMessage {
   type: MessageType.FILE_SWITCH;
   filePath: string;
   fileName: string;
+  /** Language name for the browser page's highlighter (e.g. "typescript"). */
   language: string;
+  /** VS Code language ID (e.g. "typescriptreact"), for VS Code students. */
+  languageId?: string;
   content: string;
   cursorPosition?: {
     line: number;

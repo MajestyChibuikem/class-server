@@ -9,22 +9,32 @@ export class DecorationManager {
   private selectionDecoration: vscode.TextEditorDecorationType;
 
   constructor() {
+    // Deliberately not the editor's own current-line colour: the student's
+    // cursor line must not look like the teacher's.
     this.activeLineDecoration = vscode.window.createTextEditorDecorationType({
       isWholeLine: true,
-      backgroundColor: new vscode.ThemeColor('editor.lineHighlightBackground'),
-      borderColor: new vscode.ThemeColor('editorCursor.foreground'),
+      backgroundColor: new vscode.ThemeColor('editor.rangeHighlightBackground'),
+      borderColor: new vscode.ThemeColor('focusBorder'),
       borderWidth: '0 0 0 3px',
       borderStyle: 'solid',
+      overviewRulerColor: new vscode.ThemeColor('focusBorder'),
+      overviewRulerLane: vscode.OverviewRulerLane.Full,
+      after: {
+        contentText: '  ◀ teacher',
+        color: new vscode.ThemeColor('editorCodeLens.foreground'),
+        fontStyle: 'italic',
+      },
     });
 
     this.selectionDecoration = vscode.window.createTextEditorDecorationType({
-      backgroundColor: new vscode.ThemeColor('editor.selectionHighlightBackground'),
+      backgroundColor: new vscode.ThemeColor('editor.findMatchHighlightBackground'),
       borderRadius: '2px',
     });
   }
 
   /**
-   * Apply cursor line decoration, selection highlight, and scroll focus editor into view.
+   * Apply cursor line decoration and selection highlight.
+   * @param reveal Also scroll the editor so the teacher's line is in view.
    */
   apply(
     editor: vscode.TextEditor,
@@ -33,14 +43,16 @@ export class DecorationManager {
     selection?: {
       anchor: { line: number; character: number };
       active: { line: number; character: number };
-    }
+    },
+    reveal = true
   ): void {
     const doc = editor.document;
     const maxLine = Math.max(0, doc.lineCount - 1);
     const safeLine = Math.min(Math.max(0, line), maxLine);
 
     // 1. Highlight the active cursor line
-    const lineRange = new vscode.Range(safeLine, 0, safeLine, 0);
+    // Whole line, so the "◀ teacher" label lands after the code, not before it.
+    const lineRange = doc.lineAt(safeLine).range;
     editor.setDecorations(this.activeLineDecoration, [lineRange]);
 
     // 2. Highlight text selection if present
@@ -73,6 +85,9 @@ export class DecorationManager {
     }
 
     // 3. Auto-scroll to keep teacher's explanation in view
+    if (!reveal) {
+      return;
+    }
     const safeChar = Math.max(0, character);
     const cursorPosition = new vscode.Position(safeLine, safeChar);
     editor.revealRange(

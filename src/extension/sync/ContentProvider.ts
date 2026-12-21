@@ -15,6 +15,7 @@ export class ContentProvider {
   async getFileContent(document: vscode.TextDocument): Promise<{
     content: string;
     language: string;
+    languageId: string;
     fileName: string;
     filePath: string;
   } | null> {
@@ -30,6 +31,7 @@ export class ContentProvider {
       return {
         content,
         language,
+        languageId: document.languageId,
         fileName,
         filePath,
       };

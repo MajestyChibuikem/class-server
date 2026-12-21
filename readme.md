@@ -11,9 +11,11 @@ Students view the shared code directly on their own laptop screens without havin
 ### 1. Live Code Broadcasting & Native Split-Screen
 - **Zero Projector Strain**: Students follow live coding on their own laptop screens inside their native VS Code environment.
 - **Dual-Pane 13-Inch Layout**:
-  - **Left Pane (Total Code)**: The complete file. Students can scroll up or down freely to inspect imports, helper functions, and types at their own pace.
-  - **Right Pane (Live Focus)**: Automatically follows the teacher in real time. Highlights the teacher's active cursor line and text selections, auto-scrolling to keep the current explanation in view.
-- **Instant File Switches & Debounced Edits**: Switching files broadcasts immediately; typing edits are debounced (500 ms by default) to minimize network traffic on busy classroom Wi-Fi.
+  - **Left Pane (Total Code)**: The complete file. Students can scroll up or down freely to inspect imports, helper functions, and types at their own pace. The teacher's line is marked (and shown in the scrollbar) without moving the student's scroll position.
+  - **Right Pane (Live Focus)**: Automatically follows the teacher in real time. Highlights the teacher's active cursor line (marked "◀ teacher") and text selections, auto-scrolling to keep the current explanation in view.
+  - **Syntax colouring** matches the teacher's file.
+  - **Stays out of the way**: the two panes open once when the class starts. After that, file switches and edits update them in place, never opening new tabs or pulling the student away from their own files. Closed them? Run **Classroom: Show Teacher's Code (Student)** or click the status bar.
+- **Instant File Switches & Steady Edits**: Switching files broadcasts immediately. While the teacher types, the file is sent at most every 500 ms (by default), so students keep up during long stretches of typing without flooding busy classroom Wi-Fi.
 - **Save to Workspace**: Students can use **Classroom: Copy Current File to Workspace (Student)** to save the broadcasted code directly into their local project.
 
 ### 2. Automated Attendance & Distributed Ledger
@@ -82,17 +84,19 @@ To run and debug the extension:
 ## Student Guide
 
 1. Open VS Code on your laptop.
-2. Run **Classroom: Connect to Teaching Session (Student)**.
+2. Run **Classroom: Connect to Teaching Session (Student)**, or click **Classroom Sync** in the status bar and choose **Join a Class**.
 3. If connecting for the first time, VS Code will prompt you for:
    - **Full Name** (e.g., *Jane Doe*)
    - **Student / Matriculation ID** (e.g., *CSC/2022/0142*)
-4. Enter the teacher's WebSocket URL (e.g., `ws://192.168.1.50:8765`).
-5. Two side-by-side tabs will open:
+4. Enter the address shown on the teacher's screen. Any of these work: `192.168.1.50:8765`, `http://192.168.1.50:8765`, `ws://192.168.1.50:8765`. The last address is remembered for next time.
+5. When the teacher opens a file, two side-by-side tabs open:
    - **Total Code**: Scroll and review the entire file freely.
    - **Live Focus**: Stays locked to the teacher's cursor and highlights.
 6. **Attendance**: You do not need to do anything. During class, your VS Code will silently respond to the teacher's randomized check-in challenge and save the synchronized class attendance ledger locally.
-7. To save the code locally at any point, run **Classroom: Copy Current File to Workspace (Student)**.
-8. To disconnect, run **Classroom: Disconnect from Session (Student)**.
+7. The status bar shows the file the teacher is on. Click it for options: show the code, copy it to your workspace, leave the class, or reconnect.
+8. If the Wi-Fi drops, VS Code reconnects by itself. When the teacher ends the class, the last code stays open so you can keep reading or copy it.
+9. To save the code locally at any point, run **Classroom: Copy Current File to Workspace (Student)**.
+10. To leave, run **Classroom: Disconnect from Session (Student)**.
 
 ---
 
@@ -106,7 +110,8 @@ To run and debug the extension:
 | `classroomSync.teacher.triggerAttendance` | Teacher | Trigger an immediate attendance challenge check-in. |
 | `classroomSync.teacher.configureFiles` | Teacher | Manage file exclusion patterns. |
 | `classroomSync.teacher.resetDeviceBinding` | Teacher | Forget the registered device for selected students (e.g. after a laptop change). |
-| `classroomSync.student.connect` | Student | Connect to a teacher's session using their WebSocket URL. |
+| `classroomSync.student.connect` | Student | Join a class using the address on the teacher's screen. |
+| `classroomSync.student.showCode` | Student | Reopen the Total Code and Live Focus panes. |
 | `classroomSync.student.disconnect` | Student | Disconnect from the current session. |
 | `classroomSync.student.copyToWorkspace` | Student | Save the currently received code into the local workspace. |
 | `classroomSync.student.updateProfile` | Student | Update saved Full Name and Student ID. |
@@ -120,7 +125,7 @@ Configure settings in VS Code Preferences (`Cmd+,` or `Ctrl+,`), searching for `
 | Setting | Default | Description |
 | :--- | :--- | :--- |
 | `classroomSync.server.port` | `8765` | WebSocket server port (1024–65535). |
-| `classroomSync.sync.debounceMs` | `500` | Typing debounce delay in milliseconds (100–5000 ms). |
+| `classroomSync.sync.debounceMs` | `500` | While the teacher types, send the file at most this often, in milliseconds (100–5000 ms). |
 | `classroomSync.sync.includePatterns` | `[]` | Optional allowlist glob patterns. When non-empty, only matching files are synced. |
 | `classroomSync.sync.excludePatterns` | *(See below)* | Glob patterns excluded from sync. Exclusions take precedence over includes. |
 | `classroomSync.sync.maxFileSize` | `1048576` | Maximum file size in bytes (1 MB default). |
